@@ -951,7 +951,7 @@ var COMMS=[
   {key:'options',name:'Options & Futures',desc:'Derivatives, hedging and volatility strategies.',icon:'hourglass-medium',col:['#ef4444','#ff2e93'],lines:['Selling covered calls on a steady stock','Implied volatility is crushed after earnings','Futures are pointing to a flat open','Never trade options without a defined risk','Anyone running iron condors this month?','Theta decay works for sellers every day','How do you size your futures positions?']}
 ];
 function srcGroup(){return S.groups.filter(function(g){return g.key==='src'})[0]||null}
-function allDemoPosts(){var o=[];Object.keys(DEMO).forEach(function(k){demoPosts(k).forEach(function(p){o.push(p)})});return o}
+function allDemoPosts(){return[]}
 function ensureCommunities(){
   var g=srcGroup(),changed=false;
   if(!g){g=newGroup({name:'SRC',desc:'Strategic Research Community',heat:.5,creator:'bot',members:botIds(8)});g.key='src';g.messages=[];g.total=0;S.groups.push(g);changed=true}
@@ -960,7 +960,7 @@ function ensureCommunities(){
     (og.messages||[]).forEach(function(m){if(m.uid==='me'&&!g.messages.some(function(x){return x.id===m.id})){m.cat=m.cat||og.key||'crypto';g.messages.push(m)}});
   });
   if(S.groups.length!==1||S.groups[0]!==g){S.groups=[g];changed=true}
-  if(g.feedV!==5){g.messages=allDemoPosts();g.total=g.messages.length;g.feedV=5;changed=true}
+  if(g.feedV!==6){g.messages=[];g.total=0;g.feedV=6;changed=true}
   g.messages.forEach(function(m){if(m.uid==='me'&&!m.cat)m.cat='crypto'});
   if(g.members.indexOf('me')<0)g.members.push('me');
   g.name='SRC';g.desc='Strategic Research Community';g.fixed=true;g.privacy='public';g.bomb=false;g.audience='everyone';
@@ -1941,11 +1941,7 @@ function bellHTML(){return ic('bell')+(S.notifSeen?'':'<i class="dot"></i>')}
 function refreshBells(){document.querySelectorAll('.bell').forEach(function(b){b.innerHTML=bellHTML()})}
 function openProfile(){if(openId){openId=null;renderChat()}tab='me';renderTools();renderList()}
 function openNotifs(){
-  var items=COMMS.map(function(c){
-    var p=(DEMO[c.key]||[])[0];if(!p)return'';
-    var a=AN[p.who],t=p.text.length>90?p.text.slice(0,90).replace(/\s+\S*$/,'')+'…':p.text;
-    return'<button class="ni" data-nc="'+c.key+'">'+av(hashAv(a.name),38)+'<span><b>'+esc(a.name)+'</b> posted in '+esc(c.name)+'<small>'+esc(t)+'</small></span><em>'+short(p.min*60000)+'</em></button>';
-  }).join('');
+  var items='<p class="note" style="padding:14px 4px">No notifications yet.</p>';
   openModal('<h2>Notifications</h2><div class="nlist">'+items+'</div><div class="row"><button class="btn" data-x>Close</button></div>',function(m){
     m.querySelectorAll('[data-nc]').forEach(function(b){b.onclick=function(){closeModal();goHome(b.dataset.nc)}});
   });
@@ -2031,7 +2027,7 @@ function postComment(id){
 var FEED={more:false,loading:false,loaded:false,newest:0,timer:0},followsReady=false,lastF={};
 function fbOn(){return!!(window.SRCFB&&S.user&&S.user.uid)}
 function fbCount(){var g=srcGroup();return g?g.messages.filter(function(x){return x.fb&&!x.pending}).length:0}
-function hideDemo(m){return m.bot&&String(m.id).indexOf('d_')===0&&fbCount()>=10} /* demo posts only fill an empty-looking feed */
+function hideDemo(m){return false}
 function olderBtn(g){return FEED.more?'<div style="text-align:center;padding:10px"><button class="btn small ghost" data-older>'+(FEED.loading?'Loading…':'Load older posts')+'</button></div>':''}
 function vaultPush(e){S.vault.push(e);if(fbOn())window.SRCFB.report(S.user.uid,e).catch(function(){})}
 function fb2msg(p){
@@ -2106,7 +2102,7 @@ function fbLike(m){
   var was=m.likes.indexOf('me')>-1;
   function setL(on){m.likes=on?['me']:[];if(on)S.liked[m.id]=1;else delete S.liked[m.id];save();updatePost(m.id)||renderMsgs()}
   setL(!was);
-  window.SRCFB.toggleLike(m.id,S.user.uid).then(function(on){if(on!==!was)setL(on)}).catch(function(){setL(was);toast('Couldn\'t update your like.',2200)});
+  window.SRCFB.toggleLike(m.id,S.user.uid).then(function(on){if(on!==!was)setL(on)}).catch(function(e){setL(was);console.error('like failed',e);toast('Couldn\'t update your like ('+((e&&e.code)||'error')+').',3500)});
 }
 function fbSetCC(m){m.cc=Math.max(0,(m.ccount||0)-(m.comments||[]).length)}
 function fbLoadComments(m){
