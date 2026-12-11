@@ -635,12 +635,15 @@ body.typing .cin{margin-bottom:0}
 <input type="file" id="mfile" accept="image/*" hidden><input type="file" id="gfile" accept="image/*" hidden>
 
 <script type="module">
-/* ---------- Firebase (auth + profile) ---------- */
+/* ---------- Firebase (auth, profile, posts, likes, comments, follows) ---------- */
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
          onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/13.5.0/firebase-auth.js";
-import { getFirestore, doc, getDoc, runTransaction, serverTimestamp }
+import { getFirestore, doc, getDoc, getDocs, collection, query, orderBy, limit, startAfter, where,
+         Timestamp, runTransaction, writeBatch, updateDoc, setDoc, deleteDoc, increment, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/13.5.0/firebase-firestore.js";
+import { getStorage, ref as sref, uploadString, getDownloadURL, deleteObject }
+  from "https://www.gstatic.com/firebasejs/13.5.0/firebase-storage.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyCtqtHi-lF8MLjoIFcSyIVOS5ghHfKJ0ks",
@@ -654,9 +657,14 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
+const storage = getStorage(app);
+
+const PAGE = 25;
+const ms = (t) => (t && t.toMillis ? t.toMillis() : Date.now());
+const toPost = (d) => { const x = d.data(); x.id = d.id; x.t = ms(x.createdAt); return x; };
 
 window.SRCFB = {
-  /* Opens the Google account chooser. Falls back to redirect if the popup is blocked. */
+  /* ----- auth ----- */
   async signIn() {
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: "select_account" });
@@ -673,14 +681,13 @@ window.SRCFB = {
   },
   signOut() { return signOut(auth); },
   currentUser() { return auth.currentUser; },
-  /* Calls cb once with the first auth state (user or null), then on every change. */
   onAuth(cb) { return onAuthStateChanged(auth, cb); },
+
+  /* ----- profile ----- */
   async getProfile(uid) {
     const s = await getDoc(doc(db, "users", uid));
     return s.exists() ? s.data() : null;
   },
-  /* Creates the profile and reserves the username atomically.
-     Throws Error("taken") if another account already has the name. */
   async createProfile(uid, p) {
     const key = p.name.toLowerCase();
     await runTransaction(db, async (tx) => {
@@ -689,17 +696,109 @@ window.SRCFB = {
       if (nameSnap.exists()) throw new Error("taken");
       tx.set(nameRef, { uid });
       tx.set(doc(db, "users", uid), {
-        username: p.name,
-        ageGroup: p.age,          // "teen" | "adult"; rules make this permanent
-        avatar: p.av,             // { i: icon, c: colour }
-        wallet: "",
-        createdAt: serverTimestamp()
+        username: p.name, ageGroup: p.age, avatar: p.av, wallet: "", createdAt: serverTimestamp()
       });
     });
   },
-  async saveProfileFields(uid, fields) {  // avatar / wallet only
-    const { updateDoc } = await import("https://www.gstatic.com/firebasejs/13.5.0/firebase-firestore.js");
-    await updateDoc(doc(db, "users", uid), fields);
+  async saveProfileFields(uid, fields) { await updateDoc(doc(db, "users", uid), fields); },
+
+  /* ----- feed (newest first, paged) ----- */
+  _cursor: null,
+  /* First page, or the next older page when more=true. Returns { posts, more }. */
+  async loadFeed(older) {
+    const base = [collection(db, "posts"), orderBy("createdAt", "desc")];
+    const q = older && this._cursor
+      ? query(...base, startAfter(this._cursor), limit(PAGE))
+      : query(...base, limit(PAGE));
+    const snap = await getDocs(q);
+    if (snap.docs.length) this._cursor = snap.docs[snap.docs.length - 1];
+    return { posts: snap.docs.map(toPost), more: snap.docs.length === PAGE };
+  },
+  /* Posts newer than sinceMs (one cheap query; used for the periodic check). */
+  async loadNewer(sinceMs) {
+    const q = query(collection(db, "posts"), where("createdAt", ">", Timestamp.fromMillis(sinceMs)),
+                    orderBy("createdAt", "desc"), limit(PAGE));
+    const snap = await getDocs(q);
+    return snap.docs.map(toPost);
+  },
+
+  /* ----- posts ----- */
+  async createPost(p, me) {
+    const postRef = doc(collection(db, "posts"));
+    let imgUrl = "";
+    if (p.img) {
+      const r = sref(storage, `posts/${me.uid}/${postRef.id}.jpg`);
+      await uploadString(r, p.img, "data_url", { contentType: "image/jpeg", cacheControl: "public,max-age=31536000" });
+      imgUrl = await getDownloadURL(r);
+    }
+    const data = {
+      authorId: me.uid, authorName: me.name, authorAv: me.av, authorAge: me.age,
+      text: p.text || "", cat: p.cat, likeCount: 0, commentCount: 0, createdAt: serverTimestamp()
+    };
+    if (p.chart) data.chart = { sym: p.chart.sym, name: p.chart.name, tick: p.chart.tick };
+    if (imgUrl) data.img = imgUrl;
+    const batch = writeBatch(db);
+    batch.set(postRef, data);
+    batch.update(doc(db, "users", me.uid), { lastPostAt: serverTimestamp() }); // rate limit marker
+    await batch.commit();
+    return { id: postRef.id, img: imgUrl, t: Date.now() };
+  },
+  async deletePost(id, uid) {
+    await deleteDoc(doc(db, "posts", id));
+    deleteObject(sref(storage, `posts/${uid}/${id}.jpg`)).catch(() => {});
+  },
+
+  /* ----- likes: one doc per (post, user) plus a counter, changed together ----- */
+  async toggleLike(postId, uid) {
+    const likeRef = doc(db, "posts", postId, "likes", uid);
+    const postRef = doc(db, "posts", postId);
+    return runTransaction(db, async (tx) => {
+      const s = await tx.get(likeRef);
+      if (s.exists()) {
+        tx.delete(likeRef);
+        tx.update(postRef, { likeCount: increment(-1) });
+        return false;
+      }
+      tx.set(likeRef, { t: serverTimestamp() });
+      tx.update(postRef, { likeCount: increment(1) });
+      return true;
+    });
+  },
+
+  /* ----- comments (loaded only when a post's comments are opened) ----- */
+  async getComments(postId) {
+    const q = query(collection(db, "posts", postId, "comments"), orderBy("createdAt", "asc"), limit(30));
+    const snap = await getDocs(q);
+    return snap.docs.map(toPost);
+  },
+  async addComment(postId, c, me) {
+    const cRef = doc(collection(db, "posts", postId, "comments"));
+    const batch = writeBatch(db);
+    batch.set(cRef, { authorId: me.uid, authorName: me.name, authorAv: me.av, text: c.text, createdAt: serverTimestamp() });
+    batch.update(doc(db, "posts", postId), { commentCount: increment(1) });
+    await batch.commit();
+    return { id: cRef.id, t: Date.now() };
+  },
+
+  /* ----- follows ----- */
+  async loadFollows(uid) {
+    const snap = await getDocs(query(collection(db, "users", uid, "following"), limit(1000)));
+    return snap.docs.map((d) => d.id);
+  },
+  async setFollow(uid, targetId, on) {
+    const r = doc(db, "users", uid, "following", targetId);
+    if (on) await setDoc(r, { t: serverTimestamp() });
+    else await deleteDoc(r);
+  },
+
+  /* ----- reports (write-only for users; you read them in the console) ----- */
+  async report(uid, r) {
+    await setDoc(doc(collection(db, "reports")), {
+      reporterId: uid, targetId: String(r.uid || ""), targetName: String(r.name || "").slice(0, 40),
+      postId: String(r.pid || ""), where: String(r.gname || "").slice(0, 40),
+      text: String(r.text || "").slice(0, 300), reason: String(r.reason || "").slice(0, 60),
+      createdAt: serverTimestamp()
+    });
   }
 };
 window.dispatchEvent(new Event("srcfb-ready"));
@@ -733,7 +832,14 @@ function ic(n,f){return'<i class="ph'+(f?'-fill ph-':' ph-')+n+'"></i>'}
 function fresh(){return{user:null,groups:[],moments:[],mseed2:false,vault:[],blocked:{},bots:true,seeded:false,featured:'srC2Ani7X9HhuXGuE9EHa7qKQ8pSq7hz2T2yRnA8mMa',watch:[]}}
 function load(){try{var r=localStorage.getItem(KEY);if(r)return Object.assign(fresh(),JSON.parse(r))}catch(e){}return fresh()}
 var S=load();
-function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+function save(){
+  try{
+    var g=S.groups&&S.groups.filter(function(x){return x.key==='src'})[0],all=g&&g.messages;
+    if(g)g.messages=all.filter(function(m){return!m.fb}); /* server posts are re-fetched, never stored on the device */
+    try{localStorage.setItem(KEY,JSON.stringify(S))}finally{if(g)g.messages=all}
+  }catch(e){}
+  syncFollows();
+}
 var tab='explore',filter='all',sort='hot',openId=null,lastSend=0,nameShown=false,q='',mineTab='joined';
 
 /* ---------- demo bots (stand-ins for other people, no backend yet) ---------- */
@@ -854,7 +960,7 @@ function ensureCommunities(){
     (og.messages||[]).forEach(function(m){if(m.uid==='me'&&!g.messages.some(function(x){return x.id===m.id})){m.cat=m.cat||og.key||'crypto';g.messages.push(m)}});
   });
   if(S.groups.length!==1||S.groups[0]!==g){S.groups=[g];changed=true}
-  if(g.feedV!==4){var mine=g.messages.filter(function(x){return x.uid==='me'});g.messages=allDemoPosts().concat(mine);g.total=g.messages.length;g.feedV=4;changed=true}
+  if(g.feedV!==5){g.messages=allDemoPosts();g.total=g.messages.length;g.feedV=5;changed=true}
   g.messages.forEach(function(m){if(m.uid==='me'&&!m.cat)m.cat='crypto'});
   if(g.members.indexOf('me')<0)g.members.push('me');
   g.name='SRC';g.desc='Strategic Research Community';g.fixed=true;g.privacy='public';g.bomb=false;g.audience='everyone';
@@ -885,7 +991,7 @@ function score(g){
 function bump(g,ms){g.endsAt=Math.min(g.endsAt+ms,Date.now()+g.duration*2)}
 function addMsg(g,uid,name,text,bot,img){
   var m={id:rid(),uid:uid,name:name,text:text,t:Date.now(),bot:!!bot};if(img)m.img=img;
-  g.messages.push(m);if(g.messages.length>200)g.messages.shift();g.total++;
+  g.messages.push(m);if(g.messages.length>2000)g.messages.shift();g.total++;
   if(g.bomb)bump(g,20000);
   return m;
 }
@@ -1514,7 +1620,7 @@ function dmMenu(){
     m.querySelector('[data-k=blk]').onclick=function(){closeModal();if(confirm('Block '+t.name+'? You won\'t see their posts or messages.')){S.blocked[t.uid]=t.name;dm.v='inbox';save();renderDM();renderMsgs();renderNav();toast('Blocked')}};
     m.querySelector('[data-k=rep]').onclick=function(){closeModal();
       openModal('<h2>Report conversation</h2><label>Reason<select id="rr"><option>Bullying or harassment</option><option>Sharing personal info</option><option>Inappropriate content</option><option>Spam or scam</option><option>Other</option></select></label><div class="row"><button class="btn ghost" data-x>Cancel</button><button class="btn" id="rgo">Report</button></div>',function(m2){
-        m2.querySelector('#rgo').onclick=function(){var last=t.msgs[t.msgs.length-1];S.vault.push({gname:'Private chat',uid:t.uid,name:t.name,text:last?last.text:'',reason:m2.querySelector('#rr').value,t:Date.now(),reporter:S.user.name});save();closeModal();toast('Reported. Thank you.')};
+        m2.querySelector('#rgo').onclick=function(){var last=t.msgs[t.msgs.length-1];vaultPush({gname:'Private chat',uid:t.uid,name:t.name,text:last?last.text:'',reason:m2.querySelector('#rr').value,t:Date.now(),reporter:S.user.name});save();closeModal();toast('Reported. Thank you.')};
       });
     };
   });
@@ -1892,7 +1998,7 @@ function msgHTML(m){
     var me=m.uid==='me',t=short(Date.now()-m.t),lk=(m.likes||[]).indexOf('me')>-1,bm=(S.bm||[]).indexOf(m.id)>-1;
     var nl=(m.lc||0)+(m.likes||[]).length,nc=(m.cc||0)+(m.comments||[]).length;
     var img=m.media?'<img class="pimg ch" src="'+chartURI(m.media)+'" alt="'+esc(m.media.label)+' chart">':(m.img?'<img class="pimg" src="'+m.img+'" alt="">':'');
-    return'<div class="msg'+(me?' me':'')+'" data-mid="'+m.id+'"><button class="pfb" data-pf="'+m.uid+'" data-pn="'+esc(m.name)+'" data-ph="'+esc(handleOf(m))+'" aria-label="View profile">'+av(me?S.user.av:hashAv(m.name),44)+'</button><div class="pc"><div class="w"><b data-pf="'+m.uid+'" data-pn="'+esc(m.name)+'" data-ph="'+esc(handleOf(m))+'">'+(me?'You':esc(m.name))+'</b>'+'<small>'+(me?'':esc(handleOf(m))+' · ')+t+(m.cat?' · <span class="ct" style="color:'+catCol(m.cat)+'">#'+esc(catName(m.cat))+'</span>':'')+'</small>'+'<button class="dots" data-pm="'+m.id+'" aria-label="More">'+ic('dots-three')+'</button></div>'+(m.text?'<div class="bub">'+cashHTML(esc(m.text))+'</div>':'')+(m.chart?thesisHTML(m):'')+img+
+    return'<div class="msg'+(me?' me':'')+'" data-mid="'+m.id+'"><button class="pfb" data-pf="'+m.uid+'" data-pn="'+esc(m.name)+'" data-ph="'+esc(handleOf(m))+'" aria-label="View profile">'+av(me?S.user.av:(m.av||hashAv(m.name)),44)+'</button><div class="pc"><div class="w"><b data-pf="'+m.uid+'" data-pn="'+esc(m.name)+'" data-ph="'+esc(handleOf(m))+'">'+(me?'You':esc(m.name))+'</b>'+'<small>'+(me?'':esc(handleOf(m))+' · ')+t+(m.cat?' · <span class="ct" style="color:'+catCol(m.cat)+'">#'+esc(catName(m.cat))+'</span>':'')+'</small>'+'<button class="dots" data-pm="'+m.id+'" aria-label="More">'+ic('dots-three')+'</button></div>'+(m.text?'<div class="bub">'+cashHTML(esc(m.text))+'</div>':'')+(m.chart?thesisHTML(m):'')+img+
       '<div class="acts"><button data-cm="'+m.id+'" aria-label="Comments">'+ic('chat-circle')+kf(nc)+'</button><button class="'+(lk?'on':'')+'" data-like="'+m.id+'" aria-label="Like">'+ic('heart',lk)+kf(nl)+'</button><button class="bm'+(bm?' on':'')+'" data-bm="'+m.id+'" aria-label="Save">'+ic('bookmark-simple',bm)+'</button></div>'+(openC[m.id]?cmHTML(m):'')+'</div></div>';
 }
 function renderMsgs(force){
@@ -1901,23 +2007,131 @@ function renderMsgs(force){
   var ae=document.activeElement,fid=null,fpos=0;
   box.querySelectorAll('[data-ci]').forEach(function(i){drafts[i.dataset.ci]=i.value;if(i===ae){fid=i.dataset.ci;fpos=i.selectionStart}});
   var st=box.scrollTop;
-  box.innerHTML=g.messages.filter(function(m){return!S.blocked[m.uid]&&(fv!=='following'||isFollowing(m.uid))&&(catf==='all'||m.cat===catf)}).slice().sort(function(a,b){return a.t-b.t}).map(msgHTML).join('')||(fv==='following'?'<div class="empty">'+ic('users')+'<p>You are not following anyone here yet.<br>Tap a profile picture to follow people.</p></div>':'<div class="empty"><p>'+(catf==='all'?'Quiet in here. Be the first to post.':'No posts in '+esc(catName(catf))+' yet. Be the first to post.')+'</p></div>');
+  box.innerHTML=olderBtn(g)+g.messages.filter(function(m){return!hideDemo(m)&&!S.blocked[m.uid]&&(fv!=='following'||isFollowing(m.uid))&&(catf==='all'||m.cat===catf)}).slice().sort(function(a,b){return a.t-b.t}).map(msgHTML).join('')||(fv==='following'?'<div class="empty">'+ic('users')+'<p>You are not following anyone here yet.<br>Tap a profile picture to follow people.</p></div>':'<div class="empty"><p>'+(catf==='all'?'Quiet in here. Be the first to post.':'No posts in '+esc(catName(catf))+' yet. Be the first to post.')+'</p></div>');
   mountThesisCharts(box);
   if(force){var bot=function(){box.scrollTop=box.scrollHeight};bot();requestAnimationFrame(bot);setTimeout(bot,150)}else box.scrollTop=st;
   if(fid){var fi=box.querySelector('[data-ci="'+fid+'"]');if(fi){fi.focus();try{fi.setSelectionRange(fpos,fpos)}catch(e){}}}
 }
 function cmHTML(m){
   var cs=(m.comments||[]).filter(function(c){return!S.blocked[c.uid]});
-  return'<div class="cmx">'+(cs.map(function(c){var me=c.uid==='me';return'<div class="cm">'+av(me?S.user.av:hashAv(c.name),28)+'<div class="cb"><b>'+(me?'You':esc(c.name))+'</b><small>'+short(Date.now()-c.t)+'</small><p>'+esc(c.text)+'</p></div></div>'}).join('')||'<p class="note">No comments yet.</p>')+
+  return'<div class="cmx">'+(cs.map(function(c){var me=c.uid==='me';return'<div class="cm">'+av(me?S.user.av:(c.av||hashAv(c.name)),28)+'<div class="cb"><b>'+(me?'You':esc(c.name))+'</b><small>'+short(Date.now()-c.t)+'</small><p>'+esc(c.text)+'</p></div></div>'}).join('')||'<p class="note">No comments yet.</p>')+
     '<div class="cform"><input data-ci="'+m.id+'" maxlength="200" autocomplete="off" placeholder="Add a comment…" value="'+esc(drafts[m.id]||'')+'"><button class="btn" data-cs="'+m.id+'">'+ic('paper-plane-right',1)+'</button></div><p class="note" id="cmn'+m.id+'"></p></div>';
 }
 function postComment(id){
   var m=findMsg(id),box=$('#msgs');if(!m)return;
   var inp=box.querySelector('[data-ci="'+id+'"]'),t=inp.value.trim();if(!t)return;
   var bad=checkText(t);if(bad){var n=$('#cmn'+id);if(n)n.textContent=bad;return}
+  if(m.fb){fbComment(m,t,inp,id);return}
   m.comments=m.comments||[];m.comments.push({id:rid(),uid:'me',name:S.user.name,text:t,t:Date.now()});
   drafts[id]='';inp.value='';save();updatePost(id,true)||renderMsgs();
   var fi=box.querySelector('[data-ci="'+id+'"]');if(fi)fi.focus();
+}
+
+/* ---------- backend feed (Firestore) ---------- */
+var FEED={more:false,loading:false,loaded:false,newest:0,timer:0},followsReady=false,lastF={};
+function fbOn(){return!!(window.SRCFB&&S.user&&S.user.uid)}
+function fbCount(){var g=srcGroup();return g?g.messages.filter(function(x){return x.fb&&!x.pending}).length:0}
+function hideDemo(m){return m.bot&&String(m.id).indexOf('d_')===0&&fbCount()>=10} /* demo posts only fill an empty-looking feed */
+function olderBtn(g){return FEED.more?'<div style="text-align:center;padding:10px"><button class="btn small ghost" data-older>'+(FEED.loading?'Loading…':'Load older posts')+'</button></div>':''}
+function vaultPush(e){S.vault.push(e);if(fbOn())window.SRCFB.report(S.user.uid,e).catch(function(){})}
+function fb2msg(p){
+  var mine=p.authorId===S.user.uid,liked=!!(S.liked&&S.liked[p.id]);
+  var m={id:p.id,fb:true,uid:mine?'me':p.authorId,name:p.authorName,av:p.authorAv,text:p.text||'',t:p.t,cat:p.cat,
+    likes:liked?['me']:[],lc:Math.max(0,(p.likeCount||0)-(liked?1:0)),ccount:p.commentCount||0,cc:p.commentCount||0,comments:[]};
+  if(p.chart)m.chart=p.chart;if(p.img)m.img=p.img;
+  return m;
+}
+function fbMerge(list){
+  var g=srcGroup();if(!g)return 0;var n=0;
+  list.forEach(function(p){
+    if(g.messages.some(function(x){return x.id===p.id}))return;
+    g.messages.push(fb2msg(p));n++;if(p.t>FEED.newest)FEED.newest=p.t;
+  });
+  return n;
+}
+function fbLoad(older,done){
+  if(!fbOn()||FEED.loading)return;
+  FEED.loading=true;if(older&&openId)renderMsgs();
+  window.SRCFB.loadFeed(older).then(function(r){
+    FEED.loading=false;FEED.loaded=true;FEED.more=r.more;fbMerge(r.posts);
+    if(openId){renderMsgs(!older)}renderList();
+    if(done)done();
+  }).catch(function(){FEED.loading=false;if(openId)renderMsgs();toast('Couldn\'t load posts. Check your connection.',3500)});
+}
+function fbPoll(){
+  if(!fbOn()||!FEED.loaded||FEED.loading||!openId||document.visibilityState!=='visible')return;
+  window.SRCFB.loadNewer(FEED.newest).then(function(list){
+    if(!list.length)return;
+    var box=$('#msgs'),near=!box||box.scrollHeight-box.scrollTop-box.clientHeight<80;
+    if(fbMerge(list)){renderMsgs(near);if(!near)toast('New posts',1800)}
+  }).catch(function(){});
+}
+function fbBoot(){
+  if(!fbOn())return;
+  window.SRCFB.loadFollows(S.user.uid).then(function(ids){
+    S.following=S.following||[];
+    if(S.followSynced)S.following=ids.slice();
+    else ids.forEach(function(id){if(S.following.indexOf(id)<0)S.following.push(id)});
+    S.followSynced=true;
+    lastF={};ids.forEach(function(id){lastF[id]=1});followsReady=true;
+    save(); /* pushes any follows that only existed on this device */
+    if(openId)renderMsgs();
+  }).catch(function(){});
+  fbLoad(false);
+  if(!FEED.timer)FEED.timer=setInterval(fbPoll,60000);
+}
+function syncFollows(){
+  if(!followsReady||!fbOn())return;
+  var now=S.following||[],set={};
+  now.forEach(function(id){set[id]=1;if(!lastF[id]){lastF[id]=1;window.SRCFB.setFollow(S.user.uid,id,true).catch(function(){delete lastF[id]})}});
+  Object.keys(lastF).forEach(function(id){if(!set[id]){delete lastF[id];window.SRCFB.setFollow(S.user.uid,id,false).catch(function(){lastF[id]=1})}});
+}
+function fbCreate(nm){
+  nm.fb=true;nm.pending=true;nm.ccount=0;nm.av=S.user.av;
+  window.SRCFB.createPost({text:nm.text,cat:nm.cat,chart:nm.chart,img:nm.img},{uid:S.user.uid,name:S.user.name,av:S.user.av,age:S.user.age}).then(function(r){
+    var g=srcGroup();nm.pending=false;
+    if(g&&g.messages.some(function(x){return x!==nm&&x.id===r.id}))g.messages=g.messages.filter(function(x){return x!==nm});
+    else{nm.id=r.id;if(r.img)nm.img=r.img}
+    if(openId)renderMsgs();renderList();
+  }).catch(function(e){
+    var g=srcGroup();if(g)g.messages=g.messages.filter(function(x){return x!==nm});
+    var c=e&&e.code||'';
+    toast(c.indexOf('storage/')===0?'Couldn\'t upload the photo. Try again.':c==='permission-denied'?'Slow down a little. One post every 15 seconds.':'Couldn\'t post. Check your connection and try again.',4000);
+    if(openId)renderMsgs();renderList();
+  });
+}
+function fbLike(m){
+  if(m.pending){toast('Posting…',1200);return}
+  m.likes=m.likes||[];S.liked=S.liked||{};
+  var was=m.likes.indexOf('me')>-1;
+  function setL(on){m.likes=on?['me']:[];if(on)S.liked[m.id]=1;else delete S.liked[m.id];save();updatePost(m.id)||renderMsgs()}
+  setL(!was);
+  window.SRCFB.toggleLike(m.id,S.user.uid).then(function(on){if(on!==!was)setL(on)}).catch(function(){setL(was);toast('Couldn\'t update your like.',2200)});
+}
+function fbSetCC(m){m.cc=Math.max(0,(m.ccount||0)-(m.comments||[]).length)}
+function fbLoadComments(m){
+  if(m.pending)return;m.cmLoaded=true;
+  window.SRCFB.getComments(m.id).then(function(list){
+    m.comments=list.map(function(c){return{id:c.id,uid:c.authorId===S.user.uid?'me':c.authorId,name:c.authorName,av:c.authorAv,text:c.text,t:c.t}});
+    m.ccount=Math.max(m.ccount||0,m.comments.length);fbSetCC(m);updatePost(m.id,true)||renderMsgs();
+  }).catch(function(){m.cmLoaded=false});
+}
+function fbComment(m,t,inp,id){
+  if(m.pending){toast('Posting…',1200);return}
+  inp.disabled=true;
+  window.SRCFB.addComment(m.id,{text:t},{uid:S.user.uid,name:S.user.name,av:S.user.av}).then(function(r){
+    m.comments=m.comments||[];m.comments.push({id:r.id,uid:'me',name:S.user.name,av:S.user.av,text:t,t:r.t});
+    m.ccount=(m.ccount||0)+1;fbSetCC(m);drafts[id]='';
+    updatePost(id,true)||renderMsgs();
+    var fi=$('#msgs').querySelector('[data-ci="'+id+'"]');if(fi)fi.focus();
+  }).catch(function(){inp.disabled=false;var n=$('#cmn'+id);if(n)n.textContent='Couldn\'t post your comment. Try again.'});
+}
+function fbDelete(m){
+  if(m.pending){toast('Still posting…',1500);return}
+  window.SRCFB.deletePost(m.id,S.user.uid).then(function(){
+    var g=srcGroup();if(g)g.messages=g.messages.filter(function(x){return x!==m});
+    renderMsgs();renderList();
+  }).catch(function(){toast('Couldn\'t delete that post.',2500)});
 }
 function findMsg(id){var g=cur();return g&&g.messages.concat(g.chat||[]).find(function(x){return String(x.id)===String(id)})}
 function postMenu(id){
@@ -1926,7 +2140,7 @@ function postMenu(id){
     var q=function(k){return md.querySelector('[data-k='+k+']')};
     if(q('rep'))q('rep').onclick=function(){closeModal();reportModal(m.id)};
     if(q('blk'))q('blk').onclick=function(){closeModal();if(confirm('Block '+m.name+'? You won\'t see their posts.')){S.blocked[m.uid]=m.name;save();renderMsgs();toast('Blocked')}};
-    if(q('del'))q('del').onclick=function(){closeModal();var g=cur();g.messages=g.messages.filter(function(x){return x!==m});save();renderMsgs();renderList()};
+    if(q('del'))q('del').onclick=function(){closeModal();if(m.fb){fbDelete(m);return}var g=cur();g.messages=g.messages.filter(function(x){return x!==m});save();renderMsgs();renderList()};
   });
 }
 function send(){
@@ -1939,8 +2153,9 @@ function send(){
   var nm=addMsg(g,'me',S.user.name,text,false,pendImg);nm.cat=pcat;S.lastCat=pcat;if(pth)nm.chart={sym:pth.sym,name:pth.name,tick:pth.tick};pth=null;thDismissed={};cashHide();
   if(catf!=='all'&&catf!==pcat){catf=pcat;document.querySelectorAll('#chat .ctab').forEach(function(b){b.classList.toggle('on',b.dataset.cat===catf)})}
   if(fv!=='foryou'){fv='foryou';document.querySelectorAll('#chat .ftabs button').forEach(function(b){b.classList.toggle('on',b.dataset.fv===fv)})}
-  if(pendImg){var all=[];S.groups.forEach(function(x){x.messages.forEach(function(y){if(y.img)all.push(y)})});all.sort(function(a,b){return a.t-b.t});while(all.length>12)delete all.shift().img}
+  if(pendImg){var all=[];S.groups.forEach(function(x){x.messages.forEach(function(y){if(y.img&&!y.fb)all.push(y)})});all.sort(function(a,b){return a.t-b.t});while(all.length>12)delete all.shift().img}
   pendImg='';renderPrev();inp.value='';inp.style.height='';$('#cmp').classList.remove('open');document.body.classList.remove('composing');$('#cnt').textContent='0/280';
+  if(fbOn())fbCreate(nm);
   save();renderMsgs(true);updateTimers();renderList();
 }
 
@@ -2014,7 +2229,7 @@ function momentReportModal(id){
     '<label>Reason<select id="rr"><option>Bullying or harassment</option><option>Sharing personal info</option><option>Inappropriate content</option><option>Spam or scam</option><option>Other</option></select></label>'+
     '<div class="row"><button class="btn ghost" data-x>Cancel</button><button class="btn" id="rgo">Report</button></div>',
   function(m){m.querySelector('#rgo').onclick=function(){
-    S.vault.push({gname:'Moments',uid:x.uid,name:x.name,text:x.cap||(x.art&&x.art.t)||'(photo)',kind:x.kind,reason:m.querySelector('#rr').value,t:Date.now(),reporter:S.user.name});
+    vaultPush({gname:'Moments',uid:x.uid,name:x.name,text:x.cap||(x.art&&x.art.t)||'(photo)',kind:x.kind,reason:m.querySelector('#rr').value,t:Date.now(),reporter:S.user.name});
     save();closeModal();toast('Reported. Thank you.')}});
 }
 var V={list:[],i:0,tm:null};
@@ -2111,7 +2326,7 @@ function reportModal(mid){
     '<div class="row"><button class="btn ghost" data-x>Cancel</button><button class="btn" id="rgo">Report</button></div>',
   function(m){
     m.querySelector('#rgo').onclick=function(){
-      S.vault.push({gname:g.name,uid:m0.uid,name:m0.name,text:m0.text,reason:m.querySelector('#rr').value,t:Date.now(),reporter:S.user.name});
+      vaultPush({pid:m0.fb?m0.id:'',gname:g.name,uid:m0.uid,name:m0.name,text:m0.text,reason:m.querySelector('#rr').value,t:Date.now(),reporter:S.user.name});
       save();closeModal();toast('Reported. A copy is kept for moderators even if this group explodes.',4000);
     };
   });
@@ -2143,6 +2358,7 @@ $('#chat').addEventListener('click',function(e){
 });
 $('#chat').addEventListener('click',function(e){
   var a=e.target.closest('[data-a]'),rep=e.target.closest('[data-rep]'),blk=e.target.closest('[data-blk]'),lk=e.target.closest('[data-like]'),pm=e.target.closest('[data-pm]'),cmb=e.target.closest('[data-cm]'),msg=e.target.closest('.msg');
+  if(e.target.closest('[data-older]')){var bx=$('#msgs'),h0=bx.scrollHeight,t0=bx.scrollTop;fbLoad(true,function(){bx.scrollTop=t0+(bx.scrollHeight-h0)});return}
   if(a){
     var act=a.dataset.a;
     if(act==='back')closeChat();
@@ -2158,11 +2374,11 @@ $('#chat').addEventListener('click',function(e){
     return;
   }
   if(pm){postMenu(pm.dataset.pm);return}
-  if(cmb){openC[cmb.dataset.cm]=!openC[cmb.dataset.cm];updatePost(cmb.dataset.cm,true)||renderMsgs();if(openC[cmb.dataset.cm]){var ci=$('#msgs').querySelector('[data-ci="'+cmb.dataset.cm+'"]');if(ci)ci.focus()}return}
+  if(cmb){openC[cmb.dataset.cm]=!openC[cmb.dataset.cm];updatePost(cmb.dataset.cm,true)||renderMsgs();if(openC[cmb.dataset.cm]){var fm=findMsg(cmb.dataset.cm);if(fm&&fm.fb&&!fm.cmLoaded)fbLoadComments(fm);var ci=$('#msgs').querySelector('[data-ci="'+cmb.dataset.cm+'"]');if(ci)ci.focus()}return}
   if(e.target.closest('[data-cs]')){postComment(e.target.closest('[data-cs]').dataset.cs);return}
   var bmb=e.target.closest('[data-bm]');
   if(bmb){S.bm=S.bm||[];var bi=S.bm.indexOf(bmb.dataset.bm);bi>-1?S.bm.splice(bi,1):S.bm.push(bmb.dataset.bm);save();toast(bi>-1?'Removed from saved':'Saved');updatePost(bmb.dataset.bm)||renderMsgs();return}
-  if(lk){var gg=cur(),mm=gg&&gg.messages.find(function(x){return String(x.id)===lk.dataset.like});if(mm){mm.likes=mm.likes||[];var ix=mm.likes.indexOf('me');ix>-1?mm.likes.splice(ix,1):mm.likes.push('me');save();updatePost(lk.dataset.like)||renderMsgs()}return}
+  if(lk){var gg=cur(),mm=gg&&gg.messages.find(function(x){return String(x.id)===lk.dataset.like});if(mm){if(mm.fb){fbLike(mm);return}mm.likes=mm.likes||[];var ix=mm.likes.indexOf('me');ix>-1?mm.likes.splice(ix,1):mm.likes.push('me');save();updatePost(lk.dataset.like)||renderMsgs()}return}
   if(rep){reportModal(rep.dataset.rep);return}
   if(blk){
     if(confirm('Block '+blk.dataset.bn+'? You won\'t see their messages.')){S.blocked[blk.dataset.blk]=blk.dataset.bn;save();renderMsgs();toast('Blocked')}
@@ -2218,6 +2434,7 @@ function start(){
   S.moments=S.moments.filter(function(x){return x.kind});
   if(!S.mseed2)seedMoments();
   syncHome();renderTools();renderList();
+  fbBoot();
 }
 window.addEventListener('scroll',function(){if(window.scrollX||window.scrollY)window.scrollTo(0,0)});
 function gate(){
