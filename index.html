@@ -279,6 +279,9 @@ body.composing .tabs{display:none}
 .prev button{position:absolute;top:12px;left:16px;width:26px;height:26px;border-radius:50%;border:0;background:rgba(0,0,0,.65);color:#fff;cursor:pointer;display:grid;place-items:center}
 .cm{display:flex;gap:10px;padding:8px 0}
 .cm .cb{flex:1;min-width:0}
+.cm .cdel{background:none;border:0;color:var(--mute);padding:6px;margin:-2px -4px 0 0;cursor:pointer;font-size:16px;align-self:flex-start;border-radius:8px}
+.cm .cdel:hover{color:#ff7a8a;background:var(--panel2)}
+.addrbox{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;line-height:1.5;word-break:break-all;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;color:var(--text)}
 .cm b{font-size:14px}.cm small{color:var(--mute);margin-left:6px}
 .cm p{margin:2px 0 0;font-size:15px;overflow-wrap:anywhere;white-space:pre-wrap;color:var(--text)}
 .cform{display:flex;gap:8px;margin-top:10px}
@@ -828,6 +831,13 @@ window.SRCFB = {
     batch.update(doc(db, "posts", postId), { commentCount: increment(1) });
     await batch.commit();
     return { id: cRef.id, t: Date.now() };
+  },
+
+  async deleteComment(postId, commentId) {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, "posts", postId, "comments", commentId));
+    batch.update(doc(db, "posts", postId), { commentCount: increment(-1) });
+    await batch.commit();
   },
 
   /* ----- follows ----- */
@@ -1461,13 +1471,17 @@ $('#list').addEventListener('click',function(e){
     if(walletLockEnd()){n.textContent='Your wallet is locked until '+fmtDay(walletLockEnd())+'.';return}
     if(!isCA(v)){n.textContent='That doesn’t look like a Solana address.';return}
     if(v===S.user.wallet){n.textContent='That is already your wallet.';return}
-    if(!confirm('Save this wallet?\n\n'+v+'\n\nYou won’t be able to change it for 30 days. Tips go to this address, so double-check it.'))return;
+    askConfirm({title:'Save this wallet?',ok:'Save wallet',html:
+      '<p class="note" style="margin:6px 0 10px">Tips will be sent to this address.</p>'+
+      '<div class="addrbox">'+esc(v)+'</div>'+
+      '<div class="au-lock" style="margin:12px 2px 4px">'+ic('lock-simple',1)+'<span>You won\u2019t be able to change it for 30 days, so double-check it.</span></div>'},function(){
     btn.disabled=true;n.textContent='Saving…';
     window.SRCFB.setWallet(S.user.uid,v).then(function(){
       S.user.wallet=v;S.user.walletAt=Date.now();save();toast('Tip wallet saved');renderList();
     }).catch(function(er){
       btn.disabled=false;
-      n.textContent=(er&&er.code==='permission-denied')?'You can only change your wallet once every 30 days.':'Couldn’t save. Check your connection and try again.';
+      n.textContent=(er&&er.code==='permission-denied')?'You can only change your wallet once every 30 days.':'Couldn\u2019t save. Check your connection and try again.';
+    });
     });
     return;
   }
@@ -1525,9 +1539,8 @@ function renderList(){
     html='<div class="mhd">Moments</div><div class="note" style="margin:0 2px 12px">Photos and cards that vanish after 24 hours.</div>'+(fd.length?'<div class="mgrid">'+fd.map(cardHTML).join('')+'</div>':'<div class="empty">'+ic('camera')+'<p>No moments yet. Tap the camera to post the first one.</p></div>');
   }else{
     var blocked=Object.keys(S.blocked);
-    html='<div class="card" style="text-align:center"><div style="display:flex;justify-content:center">'+av(S.user.av,84)+'</div><h3 style="margin-top:10px">'+(nameShown?'@'+esc(S.user.name):'@••••••')+' <button class="icon" id="eye" aria-label="Show or hide username" style="width:30px;height:30px;vertical-align:middle">'+ic(nameShown?'eye-slash':'eye')+'</button></h3><p>Age group: '+(S.user.age==='teen'?'Teen (13–17)':'Adult (18+)')+'</p><div class="row" style="justify-content:center"><button class="btn small ghost" id="avedit">'+ic('pencil-simple')+'Change avatar</button></div></div>'+
+    html='<div class="card" style="text-align:center"><div style="display:flex;justify-content:center">'+av(S.user.av,84)+'</div><h3 style="margin-top:10px">'+(nameShown?'@'+esc(S.user.name):'@••••••')+' <button class="icon" id="eye" aria-label="Show or hide username" style="width:30px;height:30px;vertical-align:middle">'+ic(nameShown?'eye-slash':'eye')+'</button></h3></div>'+
     '<div class="card"><h3>Tip wallet</h3><p>Add your public Solana address so people can tip you in SOL, USDC or SRC. Only paste your public address. Never share your seed phrase.</p><input id="walIn" placeholder="Solana wallet address" autocomplete="off" spellcheck="false" value="'+esc(S.user.wallet||'')+'" style="margin-top:10px"'+(walletLockEnd()?' disabled':'')+'><p class="note" id="walNote" style="margin:6px 0 0">'+(walletLockEnd()?'Locked. You can change your wallet again on '+fmtDay(walletLockEnd())+'.':'Once saved, you can only change it again after 30 days.')+'</p>'+(walletLockEnd()?'':'<div class="row" style="margin-top:8px"><button class="btn small" data-wsave>Save</button></div>')+'</div>'+
-    '<div class="card"><h3>Safety</h3><p>Links, emails and phone numbers are blocked in posts and chats. Report or block anyone from a post or message. Reports are kept for moderators ('+S.vault.length+' kept so far).</p></div>'+
     '<div class="card"><h3>Blocked</h3>'+(blocked.length?blocked.map(function(id){return'<div class="rowb"><span>'+esc(S.blocked[id])+'</span><button class="btn small ghost" data-unb="'+esc(id)+'">Unblock</button></div>'}).join(''):'<p>Nobody blocked.</p>')+'</div>'+
     '<div class="card"><h3>Reset</h3><p>Wipe everything and start over.</p><div class="row"><button class="btn small ghost" id="signout">Sign out</button><button class="btn small danger" id="reset">Reset app</button></div></div>';
   }
@@ -1698,7 +1711,7 @@ function dmMenu(){
   var t=dmFind(dm.tid);if(!t)return;
   openModal('<h2>'+esc(t.name)+'</h2><button class="mi fx" data-k="rep">'+ic('flag')+'<span>Report</span>'+ic('caret-right')+'</button><button class="mi fx" data-k="blk">'+ic('prohibit')+'<span>Block</span>'+ic('caret-right')+'</button><button class="mi red" data-k="del">'+ic('trash')+'Delete conversation</button><div class="row"><button class="btn ghost" data-x>Close</button></div>',function(m){
     m.querySelector('[data-k=del]').onclick=function(){closeModal();S.dms=S.dms.filter(function(x){return x!==t});dm.v='inbox';save();renderDM();renderNav()};
-    m.querySelector('[data-k=blk]').onclick=function(){closeModal();if(confirm('Block '+t.name+'? You won\'t see their posts or messages.')){S.blocked[t.uid]=t.name;dm.v='inbox';save();renderDM();renderMsgs();renderNav();toast('Blocked')}};
+    m.querySelector('[data-k=blk]').onclick=function(){closeModal();askConfirm({title:'Block '+t.name+'?',body:'You won\u2019t see their posts or messages.',ok:'Block',danger:1},function(){S.blocked[t.uid]=t.name;dm.v='inbox';save();renderDM();renderMsgs();renderNav();toast('Blocked')})};
     m.querySelector('[data-k=rep]').onclick=function(){closeModal();
       openModal('<h2>Report conversation</h2><label>Reason<select id="rr"><option>Bullying or harassment</option><option>Sharing personal info</option><option>Inappropriate content</option><option>Spam or scam</option><option>Other</option></select></label><div class="row"><button class="btn ghost" data-x>Cancel</button><button class="btn" id="rgo">Report</button></div>',function(m2){
         m2.querySelector('#rgo').onclick=function(){var last=t.msgs[t.msgs.length-1];vaultPush({gname:'Private chat',uid:t.uid,name:t.name,text:last?last.text:'',reason:m2.querySelector('#rr').value,t:Date.now(),reporter:S.user.name});save();closeModal();toast('Reported. Thank you.')};
@@ -2098,8 +2111,20 @@ function renderMsgs(force){
 }
 function cmHTML(m){
   var cs=(m.comments||[]).filter(function(c){return!S.blocked[c.uid]});
-  return'<div class="cmx">'+(cs.map(function(c){var me=c.uid==='me';return'<div class="cm">'+av(me?S.user.av:avFor(c.uid,c.name,c.av),28)+'<div class="cb"><b>'+(me?'You':esc(c.name))+'</b><small>'+short(Date.now()-c.t)+'</small><p>'+esc(c.text)+'</p></div></div>'}).join('')||'<p class="note">No comments yet.</p>')+
+  return'<div class="cmx">'+(cs.map(function(c){var me=c.uid==='me';return'<div class="cm">'+av(me?S.user.av:avFor(c.uid,c.name,c.av),28)+'<div class="cb"><b>'+(me?'You':esc(c.name))+'</b><small>'+short(Date.now()-c.t)+'</small><p>'+esc(c.text)+'</p></div>'+(me?'<button class="cdel" data-cdel="'+m.id+'|'+c.id+'" aria-label="Delete your comment">'+ic('trash')+'</button>':'')+'</div>'}).join('')||'<p class="note">No comments yet.</p>')+
     '<div class="cform"><input data-ci="'+m.id+'" maxlength="200" autocomplete="off" placeholder="Add a comment…" value="'+esc(drafts[m.id]||'')+'"><button class="btn" data-cs="'+m.id+'">'+ic('paper-plane-right',1)+'</button></div><p class="note" id="cmn'+m.id+'"></p></div>';
+}
+function deleteComment(pid,cid){
+  var m=findMsg(pid);if(!m)return;
+  askConfirm({title:'Delete your comment?',body:'This removes it for everyone.',ok:'Delete',danger:1},function(){
+    function done(){
+      m.comments=(m.comments||[]).filter(function(c){return c.id!==cid});
+      if(m.fb){m.ccount=Math.max(0,(m.ccount||0)-1);fbSetCC(m)}
+      updatePost(pid,true)||renderMsgs();
+    }
+    if(!m.fb){done();save();return}
+    window.SRCFB.deleteComment(pid,cid).then(done).catch(function(){toast('Couldn\u2019t delete that comment. Try again.',3000)});
+  });
 }
 function postComment(id){
   var m=findMsg(id),box=$('#msgs');if(!m)return;
@@ -2224,7 +2249,7 @@ function postMenu(id){
   openModal('<h2>Post</h2>'+(me?'<button class="mi" data-k="del">'+ic('trash')+'Delete post</button>':'<button class="mi" data-k="rep">'+ic('flag')+'Report</button><button class="mi" data-k="blk">'+ic('prohibit')+'Block '+esc(m.name)+'</button>')+'<div class="row"><button class="btn ghost" data-x>Close</button></div>',function(md){
     var q=function(k){return md.querySelector('[data-k='+k+']')};
     if(q('rep'))q('rep').onclick=function(){closeModal();reportModal(m.id)};
-    if(q('blk'))q('blk').onclick=function(){closeModal();if(confirm('Block '+m.name+'? You won\'t see their posts.')){S.blocked[m.uid]=m.name;save();renderMsgs();toast('Blocked')}};
+    if(q('blk'))q('blk').onclick=function(){closeModal();askConfirm({title:'Block '+m.name+'?',body:'You won\u2019t see their posts.',ok:'Block',danger:1},function(){S.blocked[m.uid]=m.name;save();renderMsgs();toast('Blocked')})};
     if(q('del'))q('del').onclick=function(){closeModal();if(m.fb){fbDelete(m);return}var g=cur();g.messages=g.messages.filter(function(x){return x!==m});save();renderMsgs();renderList()};
   });
 }
@@ -2335,6 +2360,11 @@ function openModal(html,mount,sticky){
   m.querySelectorAll('[data-x]').forEach(function(b){b.onclick=closeModal});
   if(!sticky)m.querySelector('.scrim').onclick=function(e){if(e.target.classList.contains('scrim'))closeModal()};
   if(mount)mount(m);
+}
+function askConfirm(o,yes){
+  openModal('<h2>'+esc(o.title)+'</h2>'+(o.html||'<p class="note" style="margin-top:6px">'+esc(o.body||'')+'</p>')+
+    '<div class="row"><button class="btn ghost" data-x>'+esc(o.cancel||'Cancel')+'</button><button class="btn'+(o.danger?' danger':'')+'" id="cfok">'+esc(o.ok||'Confirm')+'</button></div>',
+    function(m){m.querySelector('#cfok').onclick=function(){closeModal();yes()}});
 }
 function closeModal(){var m=$('#modal');m.style.display='none';m.innerHTML=''}
 
@@ -2472,7 +2502,8 @@ $('#list').addEventListener('click',function(e){
   var un=e.target.closest('[data-unb]');if(un){delete S.blocked[un.dataset.unb];save();renderList();return}
   if(e.target.id==='botsw'){S.bots=!S.bots;save();renderList();return}
   if(e.target.id==='signout'){if(window.SRCFB)window.SRCFB.signOut();return}
-  if(e.target.id==='reset'){if(confirm('Wipe everything on this device?')){try{localStorage.removeItem(KEY)}catch(x){}location.reload()}return}
+  if(e.target.id==='reset'){askConfirm({title:'Reset the app?',body:'This clears everything saved on this device. Your account and posts stay safe.',ok:'Reset',danger:1},function(){try{localStorage.removeItem(KEY)}catch(x){}location.reload()});return}
+  if(e.target.closest('#eye')){nameShown=!nameShown;renderList();return}
   var it=e.target.closest('.item');if(it)openGroup(it.dataset.id);
 });
 $('#tools').addEventListener('click',function(e){
@@ -2509,12 +2540,13 @@ $('#chat').addEventListener('click',function(e){
   if(pm){postMenu(pm.dataset.pm);return}
   if(cmb){openC[cmb.dataset.cm]=!openC[cmb.dataset.cm];updatePost(cmb.dataset.cm,true)||renderMsgs();if(openC[cmb.dataset.cm]){var fm=findMsg(cmb.dataset.cm);if(fm&&fm.fb&&!fm.cmLoaded)fbLoadComments(fm);var ci=$('#msgs').querySelector('[data-ci="'+cmb.dataset.cm+'"]');if(ci)ci.focus()}return}
   if(e.target.closest('[data-cs]')){postComment(e.target.closest('[data-cs]').dataset.cs);return}
+  if(e.target.closest('[data-cdel]')){var cd=e.target.closest('[data-cdel]').dataset.cdel.split('|');deleteComment(cd[0],cd[1]);return}
   var bmb=e.target.closest('[data-bm]');
   if(bmb){S.bm=S.bm||[];var bi=S.bm.indexOf(bmb.dataset.bm);bi>-1?S.bm.splice(bi,1):S.bm.push(bmb.dataset.bm);save();toast(bi>-1?'Removed from saved':'Saved');updatePost(bmb.dataset.bm)||renderMsgs();return}
   if(lk){var gg=cur(),mm=gg&&gg.messages.find(function(x){return String(x.id)===lk.dataset.like});if(mm){if(mm.fb){fbLike(mm);return}mm.likes=mm.likes||[];var ix=mm.likes.indexOf('me');ix>-1?mm.likes.splice(ix,1):mm.likes.push('me');save();updatePost(lk.dataset.like)||renderMsgs()}return}
   if(rep){reportModal(rep.dataset.rep);return}
   if(blk){
-    if(confirm('Block '+blk.dataset.bn+'? You won\'t see their messages.')){S.blocked[blk.dataset.blk]=blk.dataset.bn;save();renderMsgs();toast('Blocked')}
+    askConfirm({title:'Block '+blk.dataset.bn+'?',body:'You won\u2019t see their messages.',ok:'Block',danger:1},function(){S.blocked[blk.dataset.blk]=blk.dataset.bn;save();renderMsgs();toast('Blocked')});
     return;
   }
 });
