@@ -872,6 +872,15 @@ function av(a,sz){
   if(a.img&&AVPICS[a.img])return'<span class="av" style="width:'+sz+'px;height:'+sz+'px;background:#111;overflow:hidden"><img alt="" src="'+AVPICS[a.img]+'"></span>';
   return'<span class="av" style="width:'+sz+'px;height:'+sz+'px;background:'+(a.c||AVC[0])+'"><i class="ph-fill ph-'+(a.i||'ghost')+'" style="font-size:'+Math.round(sz*.56)+'px"></i></span>';
 }
+function rememberAv(uid,a){
+  if(!uid||uid==='me'||!a||!(a.img||a.i))return;
+  S.uav=S.uav||{};S.uav[uid]=a.img?{img:a.img}:{i:a.i,c:a.c};
+  var k=Object.keys(S.uav);if(k.length>300)delete S.uav[k[0]];
+}
+function avFor(uid,name,a0){
+  if(a0&&(a0.img||a0.i))return a0;
+  return(S.uav&&S.uav[uid])||hashAv(name);
+}
 function hashAv(n){var h=0;n=String(n);for(var i=0;i<n.length;i++)h=(h*31+n.charCodeAt(i))>>>0;return{i:AVI[h%AVI.length],c:AVC[(h>>3)%AVC.length]}}
 function randAv(){return{i:pick(AVI),c:pick(AVC)}}
 function ic(n,f){return'<i class="ph'+(f?'-fill ph-':' ph-')+n+'"></i>'}
@@ -1046,6 +1055,15 @@ function addMsg(g,uid,name,text,bot,img){
 function join(g,uid){
   if(g.members.indexOf(uid)<0){g.members.push(uid);g.peak=Math.max(g.peak,g.members.length);if(g.bomb)bump(g,60000)}
 }
+/* Post length: 500 "characters". Each $ counts as 3 and each emoji as 2. */
+var MAXW=500;
+var SEGR=(typeof Intl!=='undefined'&&Intl.Segmenter)?new Intl.Segmenter(undefined,{granularity:'grapheme'}):null;
+var EMOJI_RE=/\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+function graphemes(t){return SEGR?Array.from(SEGR.segment(t),function(x){return x.segment}):Array.from(t)}
+function gweight(g){return g==='$'?3:(EMOJI_RE.test(g)?2:1)}
+function wlen(t){var n=0;graphemes(t).forEach(function(g){n+=gweight(g)});return n}
+function wtrim(t,max){var n=0,o='',gs=graphemes(t);for(var i=0;i<gs.length;i++){var w=gweight(gs[i]);if(n+w>max)break;n+=w;o+=gs[i]}return o}
+function cntUpdate(v){var n=wlen(v),c=$('#cnt');if(c){c.textContent=n+'/'+MAXW;c.style.color=n>=MAXW-40?'var(--warn)':''}}
 function checkText(t){
   if(/(https?:\/\/|www\.|t\.me\/|\.com\b|\.net\b|\.ng\b|\.org\b)/i.test(t))return'Links aren\'t allowed here.';
   if(/[\w.+-]+@[\w-]+\.[\w.]+/.test(t))return'Don\'t share email addresses.';
@@ -1483,7 +1501,7 @@ function contribHTML(){
   var t=topContributors();if(t.length<3)return'';
   var o=[t[1],t[0],t[2]],rk=[2,1,3];
   return'<div class="ts"><div class="fh"><span>🔥 Trending contributors</span></div><div class="podium">'+o.map(function(u,i){
-    var n=rk[i],me=u.uid==='me',a=me?S.user.av:hashAv(u.name),sz=n===1?76:n===2?60:48;
+    var n=rk[i],me=u.uid==='me',a=me?S.user.av:avFor(u.uid,u.name),sz=n===1?76:n===2?60:48;
     return'<div class="pod cn p'+n+'"><div class="ptop"><span class="cr">'+ic('crown',1)+'</span><div class="pn">'+(me?'You':esc(u.name))+'</div><div class="ps">'+ic('fire',1)+' '+u.pts+' pts</div></div><div class="step">'+av(a,sz)+'</div></div>';
   }).join('')+'</div></div>';
 }
@@ -1559,7 +1577,7 @@ function savedPosts(){var o=[];S.groups.forEach(function(g){g.messages.forEach(f
 function savedModal(){
   var l=savedPosts();
   openModal('<h2>Bookmarks</h2>'+(l.length?'<div class="nlist">'+l.map(function(x){var me=x.m.uid==='me',t=x.m.text||'(photo)';
-    return'<div class="ni sv" data-sg="'+x.g.id+'">'+av(me?S.user.av:hashAv(x.m.name),38)+'<span><b>'+esc(me?'You':x.m.name)+'</b> in '+esc(catName(x.m.cat)||'SRC')+'<small>'+esc(t.length>110?t.slice(0,110).replace(/\s+\S*$/,'')+'…':t)+'</small></span><button class="rm" data-rm="'+x.m.id+'" aria-label="Remove bookmark">'+ic('bookmark-simple',1)+'</button></div>';
+    return'<div class="ni sv" data-sg="'+x.g.id+'">'+av(me?S.user.av:avFor(x.m.uid,x.m.name,x.m.av),38)+'<span><b>'+esc(me?'You':x.m.name)+'</b> in '+esc(catName(x.m.cat)||'SRC')+'<small>'+esc(t.length>110?t.slice(0,110).replace(/\s+\S*$/,'')+'…':t)+'</small></span><button class="rm" data-rm="'+x.m.id+'" aria-label="Remove bookmark">'+ic('bookmark-simple',1)+'</button></div>';
   }).join('')+'</div>':'<div class="exe"><p>No saved posts yet.<br>Tap the bookmark on any post to keep it here.</p></div>')+'<div class="row"><button class="btn" data-x>Close</button></div>',function(m){
     m.querySelectorAll('[data-sg]').forEach(function(b){b.onclick=function(e){
       var rm=e.target.closest('[data-rm]');
@@ -1750,7 +1768,7 @@ function isFollowing(uid){return(S.following||[]).indexOf(uid)>-1}
 function profileCard(uid,name,handle){
   if(uid==='me'){openProfile();return}
   var f=isFollowing(uid);
-  openModal('<div class="pcard"><div class="pc-av">'+av(hashAv(name),96)+'</div><h2>'+esc(name)+'</h2><p class="pc-h">'+esc(handle)+'</p>'+
+  openModal('<div class="pcard"><div class="pc-av">'+av(avFor(uid,name),96)+'</div><h2>'+esc(name)+'</h2><p class="pc-h">'+esc(handle)+'</p>'+
     '<button class="pc-follow'+(f?' on':'')+'" data-pc="follow">'+(f?'Following':'Follow')+'</button>'+
     '<div class="pc-acts"><button data-pc="chat" aria-label="Send a private message"><span>'+ic('chat-circle-text',1)+'</span>Message</button><button data-pc="tip" aria-label="Tip this user"><span>'+ic('wallet',1)+'</span>Tip</button></div>'+
     '<button class="btn ghost" data-x style="width:100%">Close</button></div>',function(m){
@@ -1764,6 +1782,13 @@ function profileCard(uid,name,handle){
     m.querySelector('[data-pc=chat]').onclick=function(){closeModal();goTab('chat');dmStart(uid,{uid:uid,name:name,handle:handle,v:false})};
     m.querySelector('[data-pc=tip]').onclick=function(){closeModal();tipModal(uid,name,handle)};
   });
+  if(fbOn()&&/^[A-Za-z0-9]{20,}$/.test(uid)&&!(S.uav&&S.uav[uid])){
+    window.SRCFB.getProfile(uid).then(function(pr){
+      if(!pr||!pr.avatar)return;rememberAv(uid,pr.avatar);
+      var box=document.querySelector('.pcard .pc-av');if(box)box.innerHTML=av(avFor(uid,name),96);
+      if(openId)renderMsgs();
+    }).catch(function(){});
+  }
 }
 $('#chat').addEventListener('click',function(e){
   var ft=e.target.closest('[data-fv]');
@@ -1860,9 +1885,9 @@ function cashUpdate(t){
 }
 function cashPick(tick){
   var t=$('#inp'),e=CASHMAP[tick];if(!t||!e)return;
-  var v=t.value,nv=(v.slice(0,cash.start)+'$'+e.tick+' '+v.slice(cash.end)).slice(0,280),caret=Math.min(cash.start+e.tick.length+2,nv.length);
+  var v=t.value,nv=wtrim(v.slice(0,cash.start)+'$'+e.tick+' '+v.slice(cash.end),MAXW),caret=Math.min(cash.start+e.tick.length+2,nv.length);
   t.value=nv;t.focus();try{t.setSelectionRange(caret,caret)}catch(x){}
-  cmpGrow(t);$('#cnt').textContent=t.value.length+'/280';
+  cmpGrow(t);cntUpdate(t.value);
   cashHide();delete thDismissed[e.sym];thAttach(e,true);postState();
 }
 function thAttach(e,auto){
@@ -1892,7 +1917,7 @@ function startThesis(sym,name){
   closeMChart(false);
   if(!(tab==='explore'&&openId))goTab('explore');
   openCompose();thAttach(e,false);
-  var ta=$('#inp');if(ta){ta.value='$'+e.tick+' ';cmpGrow(ta);$('#cnt').textContent=ta.value.length+'/280';postState();
+  var ta=$('#inp');if(ta){ta.value='$'+e.tick+' ';cmpGrow(ta);cntUpdate(ta.value);postState();
     setTimeout(function(){ta.focus();try{ta.setSelectionRange(ta.value.length,ta.value.length)}catch(x){}},280)}
 }
 $('#chat').addEventListener('input',function(e){if(e.target.id==='inp'){cashUpdate(e.target);clearTimeout(thT);thT=setTimeout(thScan,300)}});
@@ -1946,7 +1971,7 @@ function tipModal(uid,name,handle){
   var addr=walletOf(uid),ti=0,amt='',custom=false,qrOn=false,moreOn=false;
   function tok(){return TIP_TOK[ti]}
   function cur(){return tipAmt(custom?$('#tipC').value:amt,tok().dec)}
-  openModal('<div class="tip"><div class="tip-h">'+av(hashAv(name),46)+'<div><b>Tip '+esc(name)+'</b><small>'+esc(handle)+'</small></div></div>'+
+  openModal('<div class="tip"><div class="tip-h">'+av(avFor(uid,name),46)+'<div><b>Tip '+esc(name)+'</b><small>'+esc(handle)+'</small></div></div>'+
     '<div class="tip-lab">Pay with</div><div class="tip-tok" id="tipTok"></div>'+
     '<div class="tip-lab">Amount<em id="tipUsd"></em></div><div class="tip-amt" id="tipAmt"></div>'+
     '<div class="tip-cust"><input id="tipC" inputmode="decimal" placeholder="Custom amount" autocomplete="off"><span id="tipSym"></span></div>'+
@@ -2029,8 +2054,8 @@ function renderChat0(){
   c.innerHTML=chatHead(g)+'<div class="msgs" id="msgs"></div>'+
     '<button class="cfab" data-a="compose" aria-label="New post">'+ic('plus')+'</button>'+
     '<div class="cmp" id="cmp"><div class="cmp-top"><button class="icon" data-a="cclose" aria-label="Close">'+ic('x')+'</button><button class="btn" id="cpost" data-a="send" disabled>Post</button></div>'+
-    '<div class="cmp-body">'+av(S.user.av,44)+'<div class="cmp-col"><div class="catpick" id="catpick">'+catPickHTML()+'</div><textarea id="inp" maxlength="280" placeholder="What\'s happening?"></textarea><div id="prevw"></div></div></div>'+
-    '<div class="cashsug" id="cashsug" hidden></div><div class="cmp-bot"><button class="icon" data-a="pic" aria-label="Add photo">'+ic('image')+'</button><span class="cnt" id="cnt">0/280</span></div></div>';
+    '<div class="cmp-body">'+av(S.user.av,44)+'<div class="cmp-col"><div class="catpick" id="catpick">'+catPickHTML()+'</div><textarea id="inp" placeholder="What\'s happening?"></textarea><div id="prevw"></div></div></div>'+
+    '<div class="cashsug" id="cashsug" hidden></div><div class="cmp-bot"><button class="icon" data-a="pic" aria-label="Add photo">'+ic('image')+'</button><span class="cnt" id="cnt" title="Each $ counts as 3 characters and each emoji as 2.">0/500</span></div></div>';
   var sc=c.querySelector('#csc'),on=sc&&sc.querySelector('.on');if(on)sc.scrollLeft=on.offsetLeft-(sc.clientWidth-on.offsetWidth)/2;
   var fb=c.querySelector('.cfab');if(fb)fabDrag(fb);
   loadTicker(false);
@@ -2057,7 +2082,7 @@ function msgHTML(m){
     var me=m.uid==='me',t=short(Date.now()-m.t),lk=(m.likes||[]).indexOf('me')>-1,bm=(S.bm||[]).indexOf(m.id)>-1;
     var nl=(m.lc||0)+(m.likes||[]).length,nc=(m.cc||0)+(m.comments||[]).length;
     var img=m.media?'<img class="pimg ch" src="'+chartURI(m.media)+'" alt="'+esc(m.media.label)+' chart">':(m.img?'<img class="pimg" src="'+m.img+'" alt="">':'');
-    return'<div class="msg'+(me?' me':'')+'" data-mid="'+m.id+'"><button class="pfb" data-pf="'+m.uid+'" data-pn="'+esc(m.name)+'" data-ph="'+esc(handleOf(m))+'" aria-label="View profile">'+av(me?S.user.av:(m.av||hashAv(m.name)),44)+'</button><div class="pc"><div class="w"><b data-pf="'+m.uid+'" data-pn="'+esc(m.name)+'" data-ph="'+esc(handleOf(m))+'">'+(me?'You':esc(m.name))+'</b>'+'<small>'+(me?'':esc(handleOf(m))+' · ')+t+(m.cat?' · <span class="ct" style="color:'+catCol(m.cat)+'">#'+esc(catName(m.cat))+'</span>':'')+'</small>'+'<button class="dots" data-pm="'+m.id+'" aria-label="More">'+ic('dots-three')+'</button></div>'+(m.text?'<div class="bub">'+cashHTML(esc(m.text))+'</div>':'')+(m.chart?thesisHTML(m):'')+img+
+    return'<div class="msg'+(me?' me':'')+'" data-mid="'+m.id+'"><button class="pfb" data-pf="'+m.uid+'" data-pn="'+esc(m.name)+'" data-ph="'+esc(handleOf(m))+'" aria-label="View profile">'+av(me?S.user.av:avFor(m.uid,m.name,m.av),44)+'</button><div class="pc"><div class="w"><b data-pf="'+m.uid+'" data-pn="'+esc(m.name)+'" data-ph="'+esc(handleOf(m))+'">'+(me?'You':esc(m.name))+'</b>'+'<small>'+(me?'':esc(handleOf(m))+' · ')+t+(m.cat?' · <span class="ct" style="color:'+catCol(m.cat)+'">#'+esc(catName(m.cat))+'</span>':'')+'</small>'+'<button class="dots" data-pm="'+m.id+'" aria-label="More">'+ic('dots-three')+'</button></div>'+(m.text?'<div class="bub">'+cashHTML(esc(m.text))+'</div>':'')+(m.chart?thesisHTML(m):'')+img+
       '<div class="acts"><button data-cm="'+m.id+'" aria-label="Comments">'+ic('chat-circle')+kf(nc)+'</button><button class="'+(lk?'on':'')+'" data-like="'+m.id+'" aria-label="Like">'+ic('heart',lk)+kf(nl)+'</button><button class="bm'+(bm?' on':'')+'" data-bm="'+m.id+'" aria-label="Save">'+ic('bookmark-simple',bm)+'</button></div>'+(openC[m.id]?cmHTML(m):'')+'</div></div>';
 }
 function renderMsgs(force){
@@ -2073,7 +2098,7 @@ function renderMsgs(force){
 }
 function cmHTML(m){
   var cs=(m.comments||[]).filter(function(c){return!S.blocked[c.uid]});
-  return'<div class="cmx">'+(cs.map(function(c){var me=c.uid==='me';return'<div class="cm">'+av(me?S.user.av:(c.av||hashAv(c.name)),28)+'<div class="cb"><b>'+(me?'You':esc(c.name))+'</b><small>'+short(Date.now()-c.t)+'</small><p>'+esc(c.text)+'</p></div></div>'}).join('')||'<p class="note">No comments yet.</p>')+
+  return'<div class="cmx">'+(cs.map(function(c){var me=c.uid==='me';return'<div class="cm">'+av(me?S.user.av:avFor(c.uid,c.name,c.av),28)+'<div class="cb"><b>'+(me?'You':esc(c.name))+'</b><small>'+short(Date.now()-c.t)+'</small><p>'+esc(c.text)+'</p></div></div>'}).join('')||'<p class="note">No comments yet.</p>')+
     '<div class="cform"><input data-ci="'+m.id+'" maxlength="200" autocomplete="off" placeholder="Add a comment…" value="'+esc(drafts[m.id]||'')+'"><button class="btn" data-cs="'+m.id+'">'+ic('paper-plane-right',1)+'</button></div><p class="note" id="cmn'+m.id+'"></p></div>';
 }
 function postComment(id){
@@ -2098,6 +2123,7 @@ function fb2msg(p){
   var m={id:p.id,fb:true,uid:mine?'me':p.authorId,name:p.authorName,av:p.authorAv,text:p.text||'',t:p.t,cat:p.cat,
     likes:liked?['me']:[],lc:Math.max(0,(p.likeCount||0)-(liked?1:0)),ccount:p.commentCount||0,cc:p.commentCount||0,comments:[]};
   if(p.chart)m.chart=p.chart;if(p.img)m.img=p.img;
+  if(!mine)rememberAv(p.authorId,p.authorAv);
   return m;
 }
 function fbMerge(list){
@@ -2171,7 +2197,7 @@ function fbSetCC(m){m.cc=Math.max(0,(m.ccount||0)-(m.comments||[]).length)}
 function fbLoadComments(m){
   if(m.pending)return;m.cmLoaded=true;
   window.SRCFB.getComments(m.id).then(function(list){
-    m.comments=list.map(function(c){return{id:c.id,uid:c.authorId===S.user.uid?'me':c.authorId,name:c.authorName,av:c.authorAv,text:c.text,t:c.t}});
+    m.comments=list.map(function(c){if(c.authorId!==S.user.uid)rememberAv(c.authorId,c.authorAv);return{id:c.id,uid:c.authorId===S.user.uid?'me':c.authorId,name:c.authorName,av:c.authorAv,text:c.text,t:c.t}});
     m.ccount=Math.max(m.ccount||0,m.comments.length);fbSetCC(m);updatePost(m.id,true)||renderMsgs();
   }).catch(function(){m.cmLoaded=false});
 }
@@ -2206,6 +2232,7 @@ function send(){
   var g=cur(),inp=$('#inp');if(!g||!inp)return;
   var text=inp.value.replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').replace(/\n{3,}/g,'\n\n').trim();if(!text&&!pendImg)return;
   if(Date.now()-lastSend<1200){toast('Slow down a little');return}
+  if(wlen(text)>MAXW){toast('Posts can be up to 500 characters. Each $ counts as 3 and each emoji as 2.',4000);return}
   var bad=text?checkText(text):null;if(bad){toast(bad);return}
   if(/(kill myself|suicide|end my life|self[- ]?harm)/i.test(text))toast('If you\'re struggling, please talk to someone you trust or your local emergency number. You matter.',6000);
   lastSend=Date.now();
@@ -2213,7 +2240,7 @@ function send(){
   if(catf!=='all'&&catf!==pcat){catf=pcat;document.querySelectorAll('#chat .ctab').forEach(function(b){b.classList.toggle('on',b.dataset.cat===catf)})}
   if(fv!=='foryou'){fv='foryou';document.querySelectorAll('#chat .ftabs button').forEach(function(b){b.classList.toggle('on',b.dataset.fv===fv)})}
   if(pendImg){var all=[];S.groups.forEach(function(x){x.messages.forEach(function(y){if(y.img&&!y.fb)all.push(y)})});all.sort(function(a,b){return a.t-b.t});while(all.length>12)delete all.shift().img}
-  pendImg='';renderPrev();inp.value='';inp.style.height='';$('#cmp').classList.remove('open');document.body.classList.remove('composing');$('#cnt').textContent='0/280';
+  pendImg='';renderPrev();inp.value='';inp.style.height='';$('#cmp').classList.remove('open');document.body.classList.remove('composing');cntUpdate('');
   if(fbOn())fbCreate(nm);
   save();renderMsgs(true);updateTimers();renderList();
 }
@@ -2229,7 +2256,7 @@ function mediaHTML(x){
 }
 function feed(){return S.moments.filter(function(x){return Date.now()-x.t<864e5&&!S.blocked[x.uid]&&(x.age==='bot'||x.age===S.user.age)}).sort(function(a,b){return b.t-a.t})}
 function cardHTML(x){
-  var me=x.uid==='me',a=me?S.user.av:hashAv(x.name);
+  var me=x.uid==='me',a=me?S.user.av:avFor(x.uid,x.name);
   return'<div class="mcard" data-open="'+x.id+'">'+mediaHTML(x)+'<div class="ov">'+av(a,30)+'<div class="ot"><b>'+(me?'You':esc(x.name))+(x.age==='bot'?'<i class="demo">demo</i>':'')+'</b><small>'+short(Date.now()-x.t)+(x.likes.length?' · '+x.likes.length+' likes':'')+'</small></div></div></div>';
 }
 function seedMoments(){
@@ -2297,7 +2324,7 @@ function closeViewer(){clearTimeout(V.tm);$('#viewer').classList.remove('on');$(
 function stepV(d){V.i+=d;if(V.i<0)V.i=0;if(V.i>=V.list.length){closeViewer();return}showV()}
 function showV(){
   clearTimeout(V.tm);var x=V.list[V.i];if(!x){closeViewer();return}
-  var me=x.uid==='me',liked=x.likes.indexOf('me')>-1,a=me?S.user.av:hashAv(x.name);
+  var me=x.uid==='me',liked=x.likes.indexOf('me')>-1,a=me?S.user.av:avFor(x.uid,x.name);
   $('#viewer').innerHTML='<div class="vbar"><i></i></div><div class="vmedia">'+mediaHTML(x)+'</div><div class="vzl" data-v="prev"></div><div class="vzr" data-v="next"></div>'+
     '<div class="vtop">'+av(a,38)+'<div style="flex:1;min-width:0"><b>'+(me?'You':esc(x.name))+(x.age==='bot'?'<i class="demo">demo</i>':'')+'</b><div style="font-size:12px;opacity:.85">'+short(Date.now()-x.t)+'</div></div><button class="icon" data-v="close" aria-label="Close"><i class="ph-bold ph-x"></i></button></div>'+
     '<div class="vbot">'+(x.cap?'<p>'+esc(x.cap)+'</p>':'')+'<div class="vact"><button data-v="like" id="vlike">'+ic('heart',liked)+' <span>'+x.likes.length+'</span></button>'+(me?'<button data-v="del">'+ic('trash')+'Delete</button>':'<button data-v="rep">'+ic('flag')+'Report</button>')+'</div></div>';
@@ -2335,7 +2362,7 @@ function onboard(msg){
     '<button class="au-g" id="gsi" type="button">'+GLOGO+'<span>Continue with Google</span></button>'+
     '<p class="au-msg'+(msg||gmsg?' err':'')+'" id="gnote" role="status">'+esc(msg||gmsg||'')+'</p></div>'+
     '<div class="au-feats"><div>'+ic('chart-line-up')+'Live markets and thesis charts</div><div>'+ic('users-three')+'Communities that stay on topic</div><div>'+ic('wallet')+'Tip creators in SOL, USDC or SRC</div></div>'+
-    '<p class="au-fine">By continuing you confirm you are 13 or older. We only use Google to sign you in, and your name and email are never shown to others.</p>',
+    '<p class="au-fine">By continuing you confirm you are 18 or older. We only use Google to sign you in, and your name and email are never shown to others.</p>',
   function(m){
     var btn=m.querySelector('#gsi'),note=m.querySelector('#gnote'),lab=btn.querySelector('span');
     function idle(t,err){btn.disabled=false;btn.querySelector('svg')||0;lab.textContent='Continue with Google';note.className='au-msg'+(err?' err':'');note.textContent=t||''}
@@ -2353,10 +2380,16 @@ function enter(u){
   window.SRCFB.getProfile(u.uid).then(function(p){
     entering=false;
     if(!p){profileForm(u);return}
+    if(p.ageGroup!=='adult'){blockedPage();return}
     S.user={uid:u.uid,name:p.username,age:p.ageGroup,av:p.avatar||{},wallet:p.wallet||'',walletAt:+p.walletAt||0};
     if(!(p.avatar&&p.avatar.img&&AVPICS[p.avatar.img])){avatarOnly(u);return} /* older account: choose one of the six, once */
     save();hideAuth();started=true;start();
   }).catch(function(){entering=false;onboard('Couldn’t load your profile. Check your connection and try again.')});
+}
+function blockedPage(){
+  showAuth('<div class="au-card"><h1>SRC is 18+</h1><p class="au-sub">SRC is only for people aged 18 and over. This account was registered as under 18, so it can\u2019t be used.</p>'+
+    '<button class="au-g" id="bk" type="button" style="margin-top:22px"><span>Use a different Google account</span></button></div>',
+  function(m){m.querySelector('#bk').onclick=function(){window.SRCFB.signOut().then(function(){onboard()})}},1);
 }
 function avGrid(){
   return'<div class="au-avs" role="radiogroup" aria-label="Choose your avatar">'+AVIDS.map(function(id,i){
@@ -2374,10 +2407,10 @@ function wireGrid(m,state,onPick){
 }
 var LOCKNOTE='<div class="au-lock">'+ic('lock-simple',1)+'<span>Your avatar and username are permanent. You can’t change them later.</span></div>';
 function profileForm(u){
-  var old=S.user&&!S.user.uid?S.user:null,pick={img:''};
+  var old=S.user&&!S.user.uid&&S.user.age==='adult'?S.user:null,pick={img:''};
   showAuth('<div class="au-card"><h1>Create your profile</h1><p class="au-sub">Pick a name that isn’t your real one.</p>'+
     '<label for="un">Username</label><input id="un" maxlength="16" placeholder="e.g. night_owl" autocomplete="off" autocapitalize="none" spellcheck="false" value="'+esc(old?old.name:'')+'">'+
-    '<label for="ua">Your age</label><select id="ua"><option value="">Choose…</option><option value="teen"'+(old&&old.age==='teen'?' selected':'')+'>13–17</option><option value="adult"'+(old&&old.age==='adult'?' selected':'')+'>18 or older</option><option value="kid">Under 13</option></select>'+
+    '<label for="ua">Your age</label><select id="ua"><option value="">Choose\u2026</option><option value="adult">18 or older</option><option value="minor">Under 18</option></select>'+
     '<label>Choose your avatar</label>'+avGrid()+LOCKNOTE+
     '<p class="au-msg" id="unote" role="status"></p><button class="au-btn" id="ugo" type="button">Continue</button></div>'+
     '<button class="au-link" id="uout" type="button">Use a different Google account</button>',
@@ -2390,7 +2423,7 @@ function profileForm(u){
       var n=m.querySelector('#un').value.trim(),a=m.querySelector('#ua').value;
       if(!/^[a-zA-Z0-9_]{2,16}$/.test(n)){err('Username: 2–16 letters, numbers or underscores.');return}
       if(!a){err('Please choose your age group.');return}
-      if(a==='kid'){gmsg='SRC is for ages 13 and up. Come back when you’re older!';window.SRCFB.signOut();return}
+      if(a==='minor'){gmsg='SRC is for people 18 and over. Come back when you\u2019re older!';window.SRCFB.signOut();return}
       if(!pick.img){err('Choose an avatar to continue.');return}
       go.disabled=true;note.className='au-msg';note.textContent='Creating your profile…';
       var av0={img:pick.img};
@@ -2489,7 +2522,7 @@ $('#chat').addEventListener('keydown',function(e){
   if(e.target.dataset&&e.target.dataset.ci&&e.key==='Enter'){e.preventDefault();postComment(e.target.dataset.ci)}
 });
 $('#chat').addEventListener('input',function(e){
-  if(e.target.id==='inp'){var t=e.target;cmpGrow(t);$('#cnt').textContent=t.value.length+'/280';postState()}
+  if(e.target.id==='inp'){var t=e.target;if(wlen(t.value)>MAXW)t.value=wtrim(t.value,MAXW);cmpGrow(t);cntUpdate(t.value);postState()}
 });
 
 $('#viewer').addEventListener('click',function(e){
